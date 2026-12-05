@@ -73,7 +73,7 @@ async function prepareOcrImage(input) {
   }
 
   const longestSide = Math.max(bitmap.width, bitmap.height);
-  const scale = Math.min(2.5, 2200 / longestSide);
+  const scale = Math.min(2.1, 3000 / longestSide);
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
   const canvas = document.createElement("canvas");
@@ -136,8 +136,30 @@ async function prepareOcrImage(input) {
   return canvas;
 }
 
+function removeTableRules(canvas, grid) {
+  if (!canvas || !grid) return;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  context.save();
+  context.fillStyle = "#ffffff";
+  const verticalRadius = Math.max(1, Math.round(canvas.width / 1800));
+  const horizontalRadius = Math.max(1, Math.round(canvas.height / 1400));
+
+  // Remove printed table rules before OCR so Tesseract does not mistake
+  // borders for pipes, brackets, or the digit one.
+  for (const x of grid.columns.slice(1, -1)) {
+    context.fillRect(x - verticalRadius, 0, verticalRadius * 2 + 1, canvas.height);
+  }
+  for (const y of grid.rows.slice(1, -1)) {
+    context.fillRect(0, y - horizontalRadius, canvas.width, horizontalRadius * 2 + 1);
+  }
+  context.restore();
+}
+
 async function recognize(input, language, onProgress, includePrepared = false) {
   const prepared = await prepareOcrImage(input);
+  const grid = detectedGrid || detectTableGrid(prepared);
+  if (grid) removeTableRules(prepared, grid);
+
   let worker;
   try {
     worker = await createWorker(language, OEM.LSTM_ONLY, {
@@ -149,8 +171,9 @@ async function recognize(input, language, onProgress, includePrepared = false) {
         }
       }
     });
+    await worker.setParameters({ preserve_interword_spaces: "1", user_defined_dpi: "300" });
     const result = await worker.recognize(prepared, {}, { blocks: true });
-    return includePrepared ? { data: result.data, prepared } : result.data;
+    return includePrepared ? { data: result.data, prepared, grid } : result.data;
   } finally {
     if (worker) await worker.terminate();
   }
@@ -411,7 +434,7 @@ function wordsToCellText(words) {
     .trim();
 }
 
-function tableRowsFromOcr(data, prepared) {
+function tableRowsFromOcr(data, prepared, detectedGrid = null, mode = "table") {
   const words = extractOcrWords(data);
   if (!words.length) {
     return data?.text
@@ -427,18 +450,28 @@ function tableRowsFromOcr(data, prepared) {
   const cells = Array.from({ length: rowCount }, () =>
     Array.from({ length: columnCount }, () => [])
   );
+  const outsideWords = [];
 
   for (const word of words) {
     const centerX = (word.bbox.x0 + word.bbox.x1) / 2;
     const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
     const columnIndex = locateInterval(centerX, grid.columns);
     const rowIndex = locateInterval(centerY, grid.rows);
-    if (rowIndex < 0 || columnIndex < 0) continue;
+    if (rowIndex < 0 || columnIndex < 0) {
+      outsideWords.push(word);
+      continue;
+    }
     cells[rowIndex][columnIndex].push(word);
   }
 
   const rows = cells.map((row) => row.map(wordsToCellText));
-  return rows.filter((row) => row.some((cell) => cell.length > 0));
+  const tableRows = rows.filter((row) => row.some((cell) => cell.length > 0));
+
+  if (mode === "all" && outsideWords.length) {
+    const surroundingText = groupOcrWords(outsideWords).map((row) => [row.join(" ")]);
+    return [...surroundingText, ...tableRows];
+  }
+  return tableRows;
 }
 
 function pdfItemsToRows(items) {
@@ -533,7 +566,7 @@ async function processPdfToExcel(file, language, onProgress) {
       const recognized = await recognize(canvas, language, (progress) => {
         if (progress !== null) onProgress?.(((pageNumber - 1) + progress) / pdf.numPages, "Recognizing scanned page " + pageNumber);
       }, true);
-      rows.push(...tableRowsFromOcr(recognized.data, recognized.prepared));
+      rows.push(...tableRowsFromOcr(recognized.data, recognized.prepared, recognized.grid, "table"));
     }
   }
   onProgress?.(1, "Preparing Excel workbook");
@@ -565,7 +598,7 @@ async function processImageToExcel(file, language, onProgress) {
     if (progress !== null) onProgress?.(progress, "Recognizing text and table cells");
     else if (status) onProgress?.(null, status);
   }, true);
-  const rows = tableRowsFromOcr(recognized.data, recognized.prepared);
+  const rows = tableRowsFromOcr(recognized.data, recognized.prepared, recognized.grid, options.mode || "table");
   if (!rows.length && recognized.data.text) {
     return makeWorkbook(
       recognized.data.text.split(/\r?\n/).filter(Boolean).map((line) => [line]),
