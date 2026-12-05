@@ -78,6 +78,7 @@ function ToolWorkspace({ tool, onBack }) {
   const [results, setResults] = useState([]);
   const [error, setError] = useState("");
   const [language, setLanguage] = useState(tool.id === "image-to-excel" || tool.id === "pdf-to-excel" ? "eng" : "eng+urd");
+  const [extractMode, setExtractMode] = useState("table");
   const [scale, setScale] = useState("2");
   const [quality, setQuality] = useState("0.72");
   const [format, setFormat] = useState(tool.id === "image-converter" ? "image/webp" : "image/jpeg");
@@ -110,7 +111,7 @@ function ToolWorkspace({ tool, onBack }) {
     setProgress(0);
     setStatus("Preparing your files");
     try {
-      const output = await processTool(tool.id, files, { language, scale, quality, format }, (value, message) => {
+      const output = await processTool(tool.id, files, { language, scale, quality, format, mode: extractMode }, (value, message) => {
         if (typeof value === "number") setProgress(Math.max(0, Math.min(100, Math.round(value * 100))));
         if (message) setStatus(message);
       });
@@ -176,6 +177,9 @@ function ToolWorkspace({ tool, onBack }) {
         <div className="options-row">
           {(tool.id.includes("excel") || tool.id.includes("text")) && (
             <label className="option-control"><span><Languages size={15} /> OCR language</span><select value={language} onChange={(event) => setLanguage(event.target.value)}><option value="eng">English (best for tables)</option><option value="eng+urd">English + Urdu</option><option value="urd">Urdu</option></select></label>
+          )}
+          {tool.id === "image-to-excel" && (
+            <label className="option-control"><span>Extract</span><select value={extractMode} onChange={(event) => setExtractMode(event.target.value)}><option value="table">Only Table</option><option value="all">Extract All Data</option></select></label>
           )}
           {tool.id === "image-upscaler" && (
             <label className="option-control"><span><Maximize2 size={15} /> Upscale size</span><select value={scale} onChange={(event) => setScale(event.target.value)}><option value="2">2× larger</option><option value="4">4× larger</option></select></label>
