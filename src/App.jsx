@@ -80,7 +80,7 @@ function ToolWorkspace({ tool, onBack }) {
   const [language, setLanguage] = useState("eng+urd");
   const [scale, setScale] = useState("2");
   const [quality, setQuality] = useState("0.72");
-  const [format, setFormat] = useState("image/webp");
+  const [format, setFormat] = useState(tool.id === "image-converter" ? "image/webp" : "image/jpeg");
   const inputRef = useRef(null);
   const multi = Boolean(tool.multiple);
   const accepted = tool.accept;
