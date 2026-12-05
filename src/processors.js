@@ -327,7 +327,7 @@ async function extractImageTable(file, language, onProgress, mode = "table") {
       if (progress !== null) onProgress?.(progress, message || "Recognizing text");
       else if (message) onProgress?.(null, message);
     });
-    return groupOcrWords(extractOcrWords(data));
+    return inferBorderlessTableRows(extractOcrWords(data));
   }
 
   removeTableRules(prepared, grid);
@@ -500,6 +500,167 @@ function groupOcrWords(words) {
     });
     return cells.map((cell) => cell.trim());
   }).filter((row) => row.some(Boolean));
+}
+
+
+function inferBorderlessTableRows(words) {
+  const clean = (words || []).filter((word) =>
+    word.text?.trim() && word.bbox &&
+    Number.isFinite(word.bbox.x0) && Number.isFinite(word.bbox.x1) &&
+    Number.isFinite(word.bbox.y0) && Number.isFinite(word.bbox.y1)
+  );
+  if (!clean.length) return [];
+
+  const heights = clean.map((word) => Math.max(1, word.bbox.y1 - word.bbox.y0));
+  const medianHeight = median(heights);
+  const lineTolerance = Math.max(5, medianHeight * 0.48);
+  clean.sort((a, b) => {
+    const ay = (a.bbox.y0 + a.bbox.y1) / 2;
+    const by = (b.bbox.y0 + b.bbox.y1) / 2;
+    return ay - by || a.bbox.x0 - b.bbox.x0;
+  });
+
+  const lines = [];
+  for (const word of clean) {
+    const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+    let bestLine = null;
+    let bestDistance = Infinity;
+    for (const line of lines) {
+      const overlap = Math.max(0, Math.min(line.y1, word.bbox.y1) - Math.max(line.y0, word.bbox.y0));
+      const minHeight = Math.max(1, Math.min(line.y1 - line.y0, word.bbox.y1 - word.bbox.y0));
+      const distance = Math.abs(line.centerY - centerY);
+      if (overlap / minHeight >= 0.22 || distance <= lineTolerance) {
+        if (distance < bestDistance) {
+          bestLine = line;
+          bestDistance = distance;
+        }
+      }
+    }
+    if (!bestLine) {
+      bestLine = { centerY, y0: word.bbox.y0, y1: word.bbox.y1, words: [] };
+      lines.push(bestLine);
+    }
+    bestLine.words.push(word);
+    bestLine.y0 = Math.min(bestLine.y0, word.bbox.y0);
+    bestLine.y1 = Math.max(bestLine.y1, word.bbox.y1);
+    bestLine.centerY = bestLine.words.reduce(
+      (sum, item) => sum + (item.bbox.y0 + item.bbox.y1) / 2, 0
+    ) / bestLine.words.length;
+  }
+
+  const orderedLines = lines.sort((a, b) => a.centerY - b.centerY);
+  const allGaps = [];
+  orderedLines.forEach((line) => {
+    const lineWords = line.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+    for (let i = 1; i < lineWords.length; i += 1) {
+      allGaps.push(Math.max(0, lineWords[i].bbox.x0 - lineWords[i - 1].bbox.x1));
+    }
+  });
+
+  // Separate ordinary spaces between words from the wider gutters between
+  // columns. A two-cluster 1-D fit adapts to each image's font and scale.
+  const sortedGaps = allGaps.filter((gap) => gap > 0).sort((a, b) => a - b);
+  let splitThreshold = Math.max(6, medianHeight * 0.78);
+  if (sortedGaps.length >= 8) {
+    let low = sortedGaps[Math.floor(sortedGaps.length * 0.25)];
+    let high = sortedGaps[Math.floor(sortedGaps.length * 0.85)];
+    for (let iteration = 0; iteration < 12; iteration += 1) {
+      let lowSum = 0, lowCount = 0, highSum = 0, highCount = 0;
+      for (const gap of sortedGaps) {
+        if (Math.abs(gap - low) <= Math.abs(gap - high)) {
+          lowSum += gap; lowCount += 1;
+        } else {
+          highSum += gap; highCount += 1;
+        }
+      }
+      if (lowCount) low = lowSum / lowCount;
+      if (highCount) high = highSum / highCount;
+    }
+    if (high < low) [low, high] = [high, low];
+    if (high - low >= medianHeight * 0.32 && high >= low * 1.65) {
+      splitThreshold = (low + high) / 2;
+    }
+  }
+
+  const lineSegments = orderedLines.map((line) => {
+    const lineWords = line.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+    const segments = [];
+    let current = null;
+    for (const word of lineWords) {
+      const gap = current ? word.bbox.x0 - current.x1 : 0;
+      if (!current || gap >= splitThreshold) {
+        current = {
+          x0: word.bbox.x0,
+          x1: word.bbox.x1,
+          words: [word],
+          text: word.text.trim()
+        };
+        segments.push(current);
+      } else {
+        current.words.push(word);
+        current.text += " " + word.text.trim();
+        current.x1 = Math.max(current.x1, word.bbox.x1);
+      }
+    }
+    return segments;
+  });
+
+  const gutters = [];
+  lineSegments.forEach((segments, lineIndex) => {
+    for (let index = 1; index < segments.length; index += 1) {
+      const left = segments[index - 1];
+      const right = segments[index];
+      const gap = right.x0 - left.x1;
+      if (gap < splitThreshold) continue;
+      const center = (left.x1 + right.x0) / 2;
+      let cluster = gutters.find((item) =>
+        Math.abs(item.x - center) <= Math.max(10, medianHeight * 1.05)
+      );
+      if (!cluster) {
+        cluster = { x: center, count: 0, lineIds: new Set() };
+        gutters.push(cluster);
+      }
+      if (!cluster.lineIds.has(lineIndex)) {
+        cluster.lineIds.add(lineIndex);
+        cluster.count += 1;
+        cluster.x += (center - cluster.x) / cluster.count;
+      }
+    }
+  });
+
+  const minimumSupport = orderedLines.length <= 5
+    ? 2
+    : Math.max(3, Math.ceil(orderedLines.length * 0.10));
+  const boundaries = gutters
+    .filter((item) => item.count >= minimumSupport)
+    .sort((a, b) => a.x - b.x)
+    .filter((item, index, list) =>
+      index === 0 || item.x - list[index - 1].x > Math.max(9, medianHeight * 0.7)
+    );
+
+  // If no repeated table gutters are visible, retain a clean text-per-line
+  // fallback rather than inventing columns from arbitrary word spacing.
+  if (!boundaries.length) {
+    return lineSegments
+      .filter((segments) => segments.length)
+      .map((segments) => [segments.map((segment) => segment.text).join(" ")]);
+  }
+
+  return lineSegments
+    .filter((segments) => segments.length)
+    .map((segments) => {
+      const cells = Array(boundaries.length + 1).fill("");
+      for (const segment of segments) {
+        const center = (segment.x0 + segment.x1) / 2;
+        let column = 0;
+        while (column < boundaries.length && center > boundaries[column].x) column += 1;
+        cells[column] = cells[column]
+          ? cells[column] + " " + segment.text
+          : segment.text;
+      }
+      return cells.map((cell) => cell.trim());
+    })
+    .filter((row) => row.some(Boolean));
 }
 
 function detectTableGrid(canvas) {
