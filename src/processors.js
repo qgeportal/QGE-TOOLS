@@ -136,7 +136,7 @@ async function prepareOcrImage(input) {
   return canvas;
 }
 
-async function recognize(input, language, onProgress) {
+async function recognize(input, language, onProgress, includePrepared = false) {
   const prepared = await prepareOcrImage(input);
   let worker;
   try {
@@ -150,7 +150,7 @@ async function recognize(input, language, onProgress) {
       }
     });
     const result = await worker.recognize(prepared, {}, { blocks: true });
-    return result.data;
+    return includePrepared ? { data: result.data, prepared } : result.data;
   } finally {
     if (worker) await worker.terminate();
   }
@@ -310,6 +310,137 @@ function groupOcrWords(words) {
   }).filter((row) => row.some(Boolean));
 }
 
+function detectTableGrid(canvas) {
+  if (!canvas) return null;
+  const width = canvas.width;
+  const height = canvas.height;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  const pixels = context.getImageData(0, 0, width, height).data;
+  const verticalScores = new Uint32Array(width);
+  const horizontalScores = new Uint32Array(height);
+
+  for (let y = 0; y < height; y += 1) {
+    const rowOffset = y * width * 4;
+    for (let x = 0; x < width; x += 1) {
+      const offset = rowOffset + x * 4;
+      if (pixels[offset] < 40 && pixels[offset + 1] < 40 && pixels[offset + 2] < 40) {
+        verticalScores[x] += 1;
+        horizontalScores[y] += 1;
+      }
+    }
+  }
+
+  const collectLines = (scores, total, ratio) => {
+    const candidates = [];
+    for (let index = 0; index < scores.length; index += 1) {
+      if (scores[index] / total >= ratio) candidates.push(index);
+    }
+    if (!candidates.length) return [];
+    const groups = [];
+    let group = [candidates[0]];
+    for (const candidate of candidates.slice(1)) {
+      if (candidate - group[group.length - 1] <= 2) group.push(candidate);
+      else {
+        groups.push(group);
+        group = [candidate];
+      }
+    }
+    groups.push(group);
+    return groups.map((items) => Math.round(items.reduce((sum, value) => sum + value, 0) / items.length));
+  };
+
+  const xLines = collectLines(verticalScores, height, 0.55);
+  const yLines = collectLines(horizontalScores, width, 0.65);
+  const addEdges = (lines, max, minGap) => {
+    const result = [...lines];
+    if (!result.length || result[0] > minGap) result.unshift(0);
+    if (result[result.length - 1] < max - minGap) result.push(max);
+    return result.filter((value, index) => index === 0 || value - result[index - 1] >= minGap);
+  };
+
+  const columns = addEdges(xLines, width - 1, Math.max(8, Math.round(width * 0.008)));
+  const rows = addEdges(yLines, height - 1, Math.max(8, Math.round(height * 0.006)));
+  if (columns.length < 4 || rows.length < 3) return null;
+
+  const widths = columns.slice(1).map((value, index) => value - columns[index]);
+  const heights = rows.slice(1).map((value, index) => value - rows[index]);
+  if (median(widths) < 20 || median(heights) < 12) return null;
+  return { columns, rows };
+}
+
+function locateInterval(value, boundaries) {
+  for (let index = 0; index < boundaries.length - 1; index += 1) {
+    if (value >= boundaries[index] && value < boundaries[index + 1]) return index;
+  }
+  return value === boundaries[boundaries.length - 1] ? boundaries.length - 2 : -1;
+}
+
+function wordsToCellText(words) {
+  if (!words.length) return "";
+  const sorted = [...words].sort((a, b) => {
+    const ay = (a.bbox.y0 + a.bbox.y1) / 2;
+    const by = (b.bbox.y0 + b.bbox.y1) / 2;
+    return ay - by || a.bbox.x0 - b.bbox.x0;
+  });
+  const lineTolerance = Math.max(5, median(sorted.map((word) =>
+    Math.max(1, word.bbox.y1 - word.bbox.y0)
+  )) * 0.65);
+  const lines = [];
+
+  for (const word of sorted) {
+    const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+    let line = lines.find((entry) => Math.abs(entry.y - centerY) <= lineTolerance);
+    if (!line) {
+      line = { y: centerY, words: [] };
+      lines.push(line);
+    }
+    line.words.push(word);
+    line.y = line.words.reduce((sum, item) =>
+      sum + (item.bbox.y0 + item.bbox.y1) / 2, 0
+    ) / line.words.length;
+  }
+
+  return lines
+    .sort((a, b) => a.y - b.y)
+    .map((line) => line.words
+      .sort((a, b) => a.bbox.x0 - b.bbox.x0)
+      .map((word) => word.text.trim())
+      .join(" ")
+    )
+    .join(" ")
+    .trim();
+}
+
+function tableRowsFromOcr(data, prepared) {
+  const words = extractOcrWords(data);
+  if (!words.length) {
+    return data?.text
+      ? data.text.split(/\r?\n/).filter(Boolean).map((line) => [line])
+      : [];
+  }
+
+  const grid = detectTableGrid(prepared);
+  if (!grid) return groupOcrWords(words);
+
+  const rowCount = grid.rows.length - 1;
+  const columnCount = grid.columns.length - 1;
+  const cells = Array.from({ length: rowCount }, () =>
+    Array.from({ length: columnCount }, () => [])
+  );
+
+  for (const word of words) {
+    const centerX = (word.bbox.x0 + word.bbox.x1) / 2;
+    const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+    const columnIndex = locateInterval(centerX, grid.columns);
+    const rowIndex = locateInterval(centerY, grid.rows);
+    if (rowIndex < 0 || columnIndex < 0) continue;
+    cells[rowIndex][columnIndex].push(word);
+  }
+
+  const rows = cells.map((row) => row.map(wordsToCellText));
+  return rows.filter((row) => row.some((cell) => cell.length > 0));
+}
+
 function pdfItemsToRows(items) {
   const entries = (items || [])
     .filter((item) => item.str && item.str.trim() && item.transform)
@@ -399,10 +530,10 @@ async function processPdfToExcel(file, language, onProgress) {
     } else {
       onProgress?.((pageNumber - 1) / pdf.numPages, "Scanned page found — running OCR");
       const canvas = await renderPdfPage(pdf, pageNumber, 2);
-      const data = await recognize(canvas, language, (progress) => {
+      const recognized = await recognize(canvas, language, (progress) => {
         if (progress !== null) onProgress?.(((pageNumber - 1) + progress) / pdf.numPages, "Recognizing scanned page " + pageNumber);
-      });
-      rows.push(...groupOcrWords(extractOcrWords(data)));
+      }, true);
+      rows.push(...tableRowsFromOcr(recognized.data, recognized.prepared));
     }
   }
   onProgress?.(1, "Preparing Excel workbook");
@@ -430,13 +561,16 @@ async function processPdfToText(file, language, onProgress) {
 }
 
 async function processImageToExcel(file, language, onProgress) {
-  const data = await recognize(file, language, (progress, status) => {
-    if (progress !== null) onProgress?.(progress, "Recognizing text");
+  const recognized = await recognize(file, language, (progress, status) => {
+    if (progress !== null) onProgress?.(progress, "Recognizing text and table cells");
     else if (status) onProgress?.(null, status);
-  });
-  const rows = groupOcrWords(extractOcrWords(data));
-  if (!rows.length && data.text) {
-    return makeWorkbook(data.text.split(/\r?\n/).filter(Boolean).map((line) => [line]), "Image data");
+  }, true);
+  const rows = tableRowsFromOcr(recognized.data, recognized.prepared);
+  if (!rows.length && recognized.data.text) {
+    return makeWorkbook(
+      recognized.data.text.split(/\r?\n/).filter(Boolean).map((line) => [line]),
+      "Image data"
+    );
   }
   return makeWorkbook(rows, "Image data");
 }
