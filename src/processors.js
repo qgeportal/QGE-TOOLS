@@ -146,10 +146,10 @@ function removeTableRules(canvas, grid) {
 
   // Remove printed table rules before OCR so Tesseract does not mistake
   // borders for pipes, brackets, or the digit one.
-  for (const x of grid.columns.slice(1, -1)) {
+  for (const x of grid.columns) {
     context.fillRect(x - verticalRadius, 0, verticalRadius * 2 + 1, canvas.height);
   }
-  for (const y of grid.rows.slice(1, -1)) {
+  for (const y of grid.rows) {
     context.fillRect(0, y - horizontalRadius, canvas.width, horizontalRadius * 2 + 1);
   }
   context.restore();
