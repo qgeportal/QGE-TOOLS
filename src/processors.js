@@ -117,23 +117,15 @@ async function prepareOcrImage(input) {
     normalized[pixel] = Math.max(0, Math.min(255, Math.round((grayscale[pixel] - low) * 255 / range)));
   }
 
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
       const pixel = y * width + x;
-      const neighborAverage = (normalized[pixel - 1] + normalized[pixel + 1] + normalized[pixel - width] + normalized[pixel + width]) / 4;
-      const sharpened = Math.max(0, Math.min(255, Math.round(normalized[pixel] + (normalized[pixel] - neighborAverage) * 0.35)));
+      let value = normalized[pixel];
+      if (x > 0 && x < width - 1 && y > 0 && y < height - 1) {
+        const neighborAverage = (normalized[pixel - 1] + normalized[pixel + 1] + normalized[pixel - width] + normalized[pixel + width]) / 4;
+        value = Math.max(0, Math.min(255, Math.round(value + (value - neighborAverage) * 0.35)));
+      }
       const offset = pixel * 4;
-      pixels[offset] = sharpened;
-      pixels[offset + 1] = sharpened;
-      pixels[offset + 2] = sharpened;
-      pixels[offset + 3] = 255;
-    }
-  }
-  for (let pixel = 0; pixel < total; pixel += 1) {
-    const offset = pixel * 4;
-    if (offset >= pixels.length) break;
-    if (pixels[offset + 3] !== 255 || pixel === 0 || pixel === total - 1) {
-      const value = normalized[pixel];
       pixels[offset] = value;
       pixels[offset + 1] = value;
       pixels[offset + 2] = value;
@@ -163,20 +155,6 @@ async function recognize(input, language, onProgress) {
     if (worker) await worker.terminate();
   }
 }
-
-/* OCR_IMAGE_PREPROCESSOR_END */
-
-function __oldRecognizeRemoved() {
-  const worker = null;
-    logger: (event) => {
-      if (event.status === "recognizing text" && typeof event.progress === "number") {
-        onProgress?.(event.progress);
-      } else if (event.status) {
-        onProgress?.(null, event.status);
-      }
-    }
-  });
-
 
 function groupOcrWords(words) {
   const clean = (words || []).filter((word) => word.text && word.text.trim() && word.bbox);
