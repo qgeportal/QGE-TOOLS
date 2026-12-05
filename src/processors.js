@@ -287,25 +287,21 @@ function groupOcrWords(words) {
 
   return rawLines.map((segments) => {
     const cells = Array(columns.length + 1).fill("");
-    segments.forEach((segment, segmentIndex) => {
-      let columnIndex = 0;
-      if (segmentIndex > 0) {
-        let nearestIndex = -1;
-        let nearestDistance = Infinity;
-        columns.forEach((anchor, index) => {
-          const distance = Math.abs(anchor.x - segment.x0);
-          if (distance < nearestDistance) {
-            nearestDistance = distance;
-            nearestIndex = index;
-          }
-        });
-
-        if (nearestIndex >= 0 && nearestDistance <= anchorTolerance * 1.35) {
-          columnIndex = nearestIndex + 1;
-        } else {
-          columnIndex = columns.filter((anchor) => anchor.x < segment.x0).length;
+    segments.forEach((segment) => {
+      let nearestIndex = -1;
+      let nearestDistance = Infinity;
+      columns.forEach((anchor, index) => {
+        const distance = Math.abs(anchor.x - segment.x0);
+        if (distance < nearestDistance) {
+          nearestDistance = distance;
+          nearestIndex = index;
         }
-      }
+      });
+
+      const columnIndex = nearestIndex >= 0 && nearestDistance <= anchorTolerance * 1.35
+        ? nearestIndex + 1
+        : columns.filter((anchor) => anchor.x < segment.x0).length;
+
       cells[columnIndex] = cells[columnIndex]
         ? cells[columnIndex] + " " + segment.text
         : segment.text;
