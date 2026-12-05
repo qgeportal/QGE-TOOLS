@@ -64,8 +64,110 @@ async function renderPdfPage(pdf, pageNumber, scale = 1.6) {
   return canvas;
 }
 
+async function prepareOcrImage(input) {
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(input);
+  } catch {
+    return input;
+  }
+
+  const longestSide = Math.max(bitmap.width, bitmap.height);
+  const scale = Math.min(2.5, 2200 / longestSide);
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close?.();
+
+  const frame = context.getImageData(0, 0, width, height);
+  const pixels = frame.data;
+  const grayscale = new Uint8ClampedArray(width * height);
+  const histogram = new Uint32Array(256);
+
+  for (let i = 0, pixel = 0; i < pixels.length; i += 4, pixel += 1) {
+    const value = Math.round(pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114);
+    grayscale[pixel] = value;
+    histogram[value] += 1;
+  }
+
+  const total = grayscale.length;
+  const lowTarget = total * 0.02;
+  const highTarget = total * 0.98;
+  let cumulative = 0;
+  let low = 0;
+  let high = 255;
+  for (let value = 0; value < 256; value += 1) {
+    cumulative += histogram[value];
+    if (cumulative >= lowTarget) { low = value; break; }
+  }
+  cumulative = 0;
+  for (let value = 0; value < 256; value += 1) {
+    cumulative += histogram[value];
+    if (cumulative >= highTarget) { high = value; break; }
+  }
+  const range = Math.max(32, high - low);
+  const normalized = new Uint8ClampedArray(total);
+  for (let pixel = 0; pixel < total; pixel += 1) {
+    normalized[pixel] = Math.max(0, Math.min(255, Math.round((grayscale[pixel] - low) * 255 / range)));
+  }
+
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 1; x < width - 1; x += 1) {
+      const pixel = y * width + x;
+      const neighborAverage = (normalized[pixel - 1] + normalized[pixel + 1] + normalized[pixel - width] + normalized[pixel + width]) / 4;
+      const sharpened = Math.max(0, Math.min(255, Math.round(normalized[pixel] + (normalized[pixel] - neighborAverage) * 0.35)));
+      const offset = pixel * 4;
+      pixels[offset] = sharpened;
+      pixels[offset + 1] = sharpened;
+      pixels[offset + 2] = sharpened;
+      pixels[offset + 3] = 255;
+    }
+  }
+  for (let pixel = 0; pixel < total; pixel += 1) {
+    const offset = pixel * 4;
+    if (offset >= pixels.length) break;
+    if (pixels[offset + 3] !== 255 || pixel === 0 || pixel === total - 1) {
+      const value = normalized[pixel];
+      pixels[offset] = value;
+      pixels[offset + 1] = value;
+      pixels[offset + 2] = value;
+      pixels[offset + 3] = 255;
+    }
+  }
+  context.putImageData(frame, 0, 0);
+  return canvas;
+}
+
 async function recognize(input, language, onProgress) {
-  const worker = await createWorker(language, OEM.LSTM_ONLY, {
+  const prepared = await prepareOcrImage(input);
+  let worker;
+  try {
+    worker = await createWorker(language, OEM.LSTM_ONLY, {
+      logger: (event) => {
+        if (event.status === "recognizing text" && typeof event.progress === "number") {
+          onProgress?.(event.progress);
+        } else if (event.status) {
+          onProgress?.(null, event.status);
+        }
+      }
+    });
+    const result = await worker.recognize(prepared);
+    return result.data;
+  } finally {
+    if (worker) await worker.terminate();
+  }
+}
+
+/* OCR_IMAGE_PREPROCESSOR_END */
+
+function __oldRecognizeRemoved() {
+  const worker = null;
     logger: (event) => {
       if (event.status === "recognizing text" && typeof event.progress === "number") {
         onProgress?.(event.progress);
@@ -74,13 +176,7 @@ async function recognize(input, language, onProgress) {
       }
     }
   });
-  try {
-    const result = await worker.recognize(input);
-    return result.data;
-  } finally {
-    await worker.terminate();
-  }
-}
+
 
 function groupOcrWords(words) {
   const clean = (words || []).filter((word) => word.text && word.text.trim() && word.bbox);
