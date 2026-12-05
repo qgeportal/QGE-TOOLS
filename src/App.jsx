@@ -31,7 +31,7 @@ const categories = [
 
 const infoByTool = {
   "pdf-to-excel": { title: "Convert PDF to Excel", detail: "Extract tables from searchable PDFs. Scanned pages are automatically sent through OCR.", note: "Text and table positions are reconstructed where possible; complex layouts may need a quick tidy-up in Excel." },
-  "image-to-excel": { title: "Convert Image to Excel", detail: "Extract table-like rows from a photograph or screenshot and export them as an Excel workbook.", note: "The image is automatically enlarged and contrast-enhanced before OCR. For best results, use a straight-on photo with clearly separated rows and columns." },
+  "image-to-excel": { title: "Convert Image to Excel", detail: "Extract table-like rows from a photograph or screenshot and export them as an Excel workbook.", note: "The image is automatically enlarged and contrast-enhanced before OCR. Table grid lines are detected to keep every value in its correct column. English OCR is selected by default for product codes and prices." },
   "image-to-text": { title: "Extract Text from Image", detail: "Recognize printed text in photos and screenshots using English or Urdu OCR.", note: "QGE TOOLS automatically enlarges, sharpens and improves contrast before OCR. Very blurred, handwritten or missing characters may still be uncertain." },
   "pdf-to-text": { title: "Extract Text from PDF", detail: "Read selectable text directly and automatically OCR scanned PDF pages.", note: "OCR language data is downloaded on first use; document processing happens in your browser." },
   "pdf-to-image": { title: "Convert PDF to Images", detail: "Render every page as a high-resolution PNG and package the results into one ZIP file.", note: "Large documents may use significant browser memory." },
@@ -77,7 +77,7 @@ function ToolWorkspace({ tool, onBack }) {
   const [status, setStatus] = useState("");
   const [results, setResults] = useState([]);
   const [error, setError] = useState("");
-  const [language, setLanguage] = useState("eng+urd");
+  const [language, setLanguage] = useState(tool.id === "image-to-excel" || tool.id === "pdf-to-excel" ? "eng" : "eng+urd");
   const [scale, setScale] = useState("2");
   const [quality, setQuality] = useState("0.72");
   const [format, setFormat] = useState(tool.id === "image-converter" ? "image/webp" : "image/jpeg");
@@ -175,7 +175,7 @@ function ToolWorkspace({ tool, onBack }) {
 
         <div className="options-row">
           {(tool.id.includes("excel") || tool.id.includes("text")) && (
-            <label className="option-control"><span><Languages size={15} /> OCR language</span><select value={language} onChange={(event) => setLanguage(event.target.value)}><option value="eng+urd">English + Urdu</option><option value="eng">English</option><option value="urd">Urdu</option></select></label>
+            <label className="option-control"><span><Languages size={15} /> OCR language</span><select value={language} onChange={(event) => setLanguage(event.target.value)}><option value="eng">English (best for tables)</option><option value="eng+urd">English + Urdu</option><option value="urd">Urdu</option></select></label>
           )}
           {tool.id === "image-upscaler" && (
             <label className="option-control"><span><Maximize2 size={15} /> Upscale size</span><select value={scale} onChange={(event) => setScale(event.target.value)}><option value="2">2× larger</option><option value="4">4× larger</option></select></label>
