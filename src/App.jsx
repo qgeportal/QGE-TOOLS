@@ -31,8 +31,8 @@ const categories = [
 
 const infoByTool = {
   "pdf-to-excel": { title: "Convert PDF to Excel", detail: "Extract tables from searchable PDFs. Scanned pages are automatically sent through OCR.", note: "Text and table positions are reconstructed where possible; complex layouts may need a quick tidy-up in Excel." },
-  "image-to-excel": { title: "Convert Image to Excel", detail: "Extract table-like rows from a photograph or screenshot and export them as an Excel workbook.", note: "For best results, use a sharp, straight-on image with visible table borders or clear column spacing." },
-  "image-to-text": { title: "Extract Text from Image", detail: "Recognize printed text in photos and screenshots using English or Urdu OCR.", note: "Blurry, handwritten or low-contrast text may not be recognized accurately." },
+  "image-to-excel": { title: "Convert Image to Excel", detail: "Extract table-like rows from a photograph or screenshot and export them as an Excel workbook.", note: "The image is automatically enlarged and contrast-enhanced before OCR. For best results, use a straight-on photo with clearly separated rows and columns." },
+  "image-to-text": { title: "Extract Text from Image", detail: "Recognize printed text in photos and screenshots using English or Urdu OCR.", note: "QGE TOOLS automatically enlarges, sharpens and improves contrast before OCR. Very blurred, handwritten or missing characters may still be uncertain." },
   "pdf-to-text": { title: "Extract Text from PDF", detail: "Read selectable text directly and automatically OCR scanned PDF pages.", note: "OCR language data is downloaded on first use; document processing happens in your browser." },
   "pdf-to-image": { title: "Convert PDF to Images", detail: "Render every page as a high-resolution PNG and package the results into one ZIP file.", note: "Large documents may use significant browser memory." },
   "image-to-pdf": { title: "Convert Image to PDF", detail: "Place a JPG, PNG or other browser-supported image on a PDF page.", note: "The PDF page matches the image dimensions." },
