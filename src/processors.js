@@ -174,7 +174,7 @@ function removeTableRules(canvas, grid) {
 
   context.save();
   context.fillStyle = "#ffffff";
-  const iconSize = Math.max(16, Math.round(canvas.width / 150));
+  const iconSize = Math.max(16, Math.round(canvas.width / 80));
   const iconBottom = grid.rows[1] - 3;
   for (let index = 1; index < grid.columns.length; index += 1) {
     const x = grid.columns[index] - iconSize - 3;
