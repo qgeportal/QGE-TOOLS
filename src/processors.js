@@ -226,44 +226,113 @@ function cellConfidence(words) {
 
 async function extractTableByColumns(source, grid, language, onProgress, mode = "table") {
   const worker = await createOcrWorker(language, onProgress);
-  const rowCount = grid.rows.length - 1;
   const columnCount = grid.columns.length - 1;
-  const cells = Array.from({ length: rowCount }, () =>
-    Array.from({ length: columnCount }, () => [])
-  );
+  const columnWords = Array.from({ length: columnCount }, () => []);
+  const top = grid.rows[0] + 3;
+  const bottom = grid.rows[grid.rows.length - 1] - 3;
 
   try {
     for (let column = 0; column < columnCount; column += 1) {
       const left = grid.columns[column] + 4;
       const right = grid.columns[column + 1] - 4;
-      const top = grid.rows[0] + 3;
-      const bottom = grid.rows[grid.rows.length - 1] - 3;
       const region = createRegionCanvas(source, left, top, right, bottom, 1, 16);
       const result = await worker.recognize(region.canvas, {}, { blocks: true });
       const words = extractOcrWords(result.data);
       const yOffset = top - region.padding;
 
       for (const word of words) {
-        const centerY = (word.bbox.y0 + word.bbox.y1) / 2 + yOffset;
-        const rowIndex = locateInterval(centerY, grid.rows);
-        if (rowIndex >= 0) {
-          cells[rowIndex][column].push({
-            ...word,
-            bbox: {
-              ...word.bbox,
-              y0: word.bbox.y0 + yOffset,
-              y1: word.bbox.y1 + yOffset
-            }
-          });
-        }
+        columnWords[column].push({
+          ...word,
+          column,
+          bbox: {
+            ...word.bbox,
+            y0: word.bbox.y0 + yOffset,
+            y1: word.bbox.y1 + yOffset
+          }
+        });
       }
       onProgress?.((column + 1) / columnCount, "Reading table column " + (column + 1) + " of " + columnCount);
+    }
+
+    const allWords = columnWords.flat();
+    if (!allWords.length) return [];
+
+    const medianWordHeight = median(allWords.map((word) =>
+      Math.max(1, word.bbox.y1 - word.bbox.y0)
+    ));
+    const detectedRowCount = grid.rows.length - 1;
+
+    // Some documents have vertical column dividers but no horizontal
+    // row dividers. In that case, use OCR baselines to reconstruct rows
+    // instead of putting the entire column into one oversized grid cell.
+    const rowGroups = [];
+    if (detectedRowCount < 5) {
+      const orderedWords = [...allWords].sort((a, b) => {
+        const ay = (a.bbox.y0 + a.bbox.y1) / 2;
+        const by = (b.bbox.y0 + b.bbox.y1) / 2;
+        return ay - by || a.column - b.column || a.bbox.x0 - b.bbox.x0;
+      });
+      const lineTolerance = Math.max(5, medianWordHeight * 0.58);
+
+      for (const word of orderedWords) {
+        const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+        let best = null;
+        let distance = Infinity;
+        for (const row of rowGroups) {
+          const overlap = Math.max(0, Math.min(row.y1, word.bbox.y1) - Math.max(row.y0, word.bbox.y0));
+          const minHeight = Math.max(1, Math.min(row.y1 - row.y0, word.bbox.y1 - word.bbox.y0));
+          const currentDistance = Math.abs(row.centerY - centerY);
+          if (overlap / minHeight >= 0.2 || currentDistance <= lineTolerance) {
+            if (currentDistance < distance) {
+              best = row;
+              distance = currentDistance;
+            }
+          }
+        }
+        if (!best) {
+          best = { centerY, y0: word.bbox.y0, y1: word.bbox.y1, words: [] };
+          rowGroups.push(best);
+        }
+        best.words.push(word);
+        best.y0 = Math.min(best.y0, word.bbox.y0);
+        best.y1 = Math.max(best.y1, word.bbox.y1);
+        best.centerY = best.words.reduce(
+          (sum, item) => sum + (item.bbox.y0 + item.bbox.y1) / 2, 0
+        ) / best.words.length;
+      }
+      rowGroups.sort((a, b) => a.centerY - b.centerY);
+    }
+
+    const useDetectedRows = detectedRowCount >= 5;
+    let cells;
+    let rowBounds;
+
+    if (useDetectedRows) {
+      cells = Array.from({ length: detectedRowCount }, () =>
+        Array.from({ length: columnCount }, () => [])
+      );
+      rowBounds = grid.rows;
+      for (const word of allWords) {
+        const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+        const rowIndex = locateInterval(centerY, grid.rows);
+        if (rowIndex >= 0) cells[rowIndex][word.column].push(word);
+      }
+    } else {
+      cells = rowGroups.map(() => Array.from({ length: columnCount }, () => []));
+      rowBounds = [top];
+      for (let index = 0; index < rowGroups.length - 1; index += 1) {
+        rowBounds.push((rowGroups[index].centerY + rowGroups[index + 1].centerY) / 2);
+      }
+      rowBounds.push(bottom);
+      rowGroups.forEach((row, rowIndex) => {
+        row.words.forEach((word) => cells[rowIndex][word.column].push(word));
+      });
     }
 
     const output = cells.map((row) => row.map(wordsToCellText));
     const retryQueue = [];
 
-    for (let row = 0; row < rowCount; row += 1) {
+    for (let row = 0; row < cells.length; row += 1) {
       for (let column = 0; column < columnCount; column += 1) {
         const words = cells[row][column];
         if (!words.length) continue;
@@ -271,7 +340,7 @@ async function extractTableByColumns(source, grid, language, onProgress, mode = 
         const confidence = cellConfidence(words);
         const looksLikeNoise = /^[\]\[|(){}~'.,:;_]+$/.test(text);
         if (confidence < 62 || looksLikeNoise || /^0[)\]]$/.test(text)) {
-          retryQueue.push({ row, column, words, confidence, text, looksLikeNoise });
+          retryQueue.push({ row, column, confidence, text, looksLikeNoise });
         }
       }
     }
@@ -280,9 +349,10 @@ async function extractTableByColumns(source, grid, language, onProgress, mode = 
       const item = retryQueue[index];
       const left = grid.columns[item.column] + 4;
       const right = grid.columns[item.column + 1] - 4;
-      const top = grid.rows[item.row] + 4;
-      const bottom = grid.rows[item.row + 1] - 4;
-      const region = createRegionCanvas(source, left, top, right, bottom, 2.2, 18);
+      const paddingY = Math.max(8, Math.round(medianWordHeight * 0.8));
+      const cellTop = Math.max(top, rowBounds[item.row] - paddingY);
+      const cellBottom = Math.min(bottom, rowBounds[item.row + 1] + paddingY);
+      const region = createRegionCanvas(source, left, cellTop, right, cellBottom, 2.2, 18);
       const retried = await worker.recognize(region.canvas, {}, { blocks: true });
       const retryWords = extractOcrWords(retried.data);
       const retryText = wordsToCellText(retryWords);
@@ -299,8 +369,8 @@ async function extractTableByColumns(source, grid, language, onProgress, mode = 
 
     if (mode === "all") {
       const whole = await worker.recognize(source, {}, { blocks: true });
-      const allWords = extractOcrWords(whole.data);
-      const outside = allWords.filter((word) => {
+      const allTextWords = extractOcrWords(whole.data);
+      const outside = allTextWords.filter((word) => {
         const x = (word.bbox.x0 + word.bbox.x1) / 2;
         const y = (word.bbox.y0 + word.bbox.y1) / 2;
         return x < grid.columns[0] || x > grid.columns[grid.columns.length - 1] ||
@@ -317,7 +387,6 @@ async function extractTableByColumns(source, grid, language, onProgress, mode = 
     await worker.terminate();
   }
 }
-
 async function extractImageTable(file, language, onProgress, mode = "table") {
   const prepared = await prepareOcrImage(file);
   const grid = detectTableGrid(prepared);
