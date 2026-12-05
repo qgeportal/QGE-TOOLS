@@ -43,3 +43,13 @@ PDF-to-Excel uses text positions and spacing to infer rows and columns. Complex 
 ## Technology
 
 React, Vite, PDF.js, pdf-lib, SheetJS, Tesseract.js and JSZip.
+
+## GitHub Pages deployment
+
+This repository is configured for GitHub Pages at:
+
+`https://qgeportal.github.io/QGE-TOOLS/`
+
+The Vite base path is set to `/QGE-TOOLS/`. Pushes to `main` run the GitHub Actions workflow in `.github/workflows/build.yml`, which builds `dist/` and publishes it with the official Pages artifact/deploy actions.
+
+One-time repository setup: open **Settings → Pages** and set **Build and deployment → Source** to **GitHub Actions**. Then the workflow can deploy every subsequent push to `main`.
