@@ -149,45 +149,169 @@ async function recognize(input, language, onProgress) {
         }
       }
     });
-    const result = await worker.recognize(prepared);
+    const result = await worker.recognize(prepared, {}, { blocks: true });
     return result.data;
   } finally {
     if (worker) await worker.terminate();
   }
 }
 
+function extractOcrWords(data) {
+  const words = [];
+  for (const block of data?.blocks || []) {
+    for (const paragraph of block.paragraphs || []) {
+      for (const line of paragraph.lines || []) {
+        for (const word of line.words || []) {
+          if (!word.text?.trim() || !word.bbox) continue;
+          words.push({
+            text: word.text.trim(),
+            confidence: word.confidence,
+            bbox: {
+              x0: word.bbox.x0,
+              y0: word.bbox.y0,
+              x1: word.bbox.x1,
+              y1: word.bbox.y1
+            }
+          });
+        }
+      }
+    }
+  }
+  return words;
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
 function groupOcrWords(words) {
-  const clean = (words || []).filter((word) => word.text && word.text.trim() && word.bbox);
-  clean.sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
+  const clean = (words || []).filter((word) =>
+    word.text?.trim() &&
+    word.bbox &&
+    Number.isFinite(word.bbox.x0) &&
+    Number.isFinite(word.bbox.y0) &&
+    Number.isFinite(word.bbox.x1) &&
+    Number.isFinite(word.bbox.y1)
+  );
+  if (!clean.length) return [];
+
+  const medianHeight = median(clean.map((word) => Math.max(1, word.bbox.y1 - word.bbox.y0)));
+  const lineTolerance = Math.max(7, medianHeight * 0.55);
+  clean.sort((a, b) => {
+    const ay = (a.bbox.y0 + a.bbox.y1) / 2;
+    const by = (b.bbox.y0 + b.bbox.y1) / 2;
+    return ay - by || a.bbox.x0 - b.bbox.x0;
+  });
+
   const lines = [];
   for (const word of clean) {
-    const y = (word.bbox.y0 + word.bbox.y1) / 2;
-    let line = lines.find((entry) => Math.abs(entry.y - y) < Math.max(9, (word.bbox.y1 - word.bbox.y0) * 0.65));
+    const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+    let line = lines.find((entry) => Math.abs(entry.y - centerY) <= lineTolerance);
     if (!line) {
-      line = { y, words: [] };
+      line = { y: centerY, words: [] };
       lines.push(line);
     }
     line.words.push(word);
-    line.y = line.words.reduce((sum, item) => sum + (item.bbox.y0 + item.bbox.y1) / 2, 0) / line.words.length;
+    line.y = line.words.reduce(
+      (sum, item) => sum + (item.bbox.y0 + item.bbox.y1) / 2,
+      0
+    ) / line.words.length;
   }
-  return lines.sort((a, b) => a.y - b.y).map((line) => {
-    const row = [];
-    const lineWords = line.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
-    let cell = "";
-    let previous = null;
-    for (const word of lineWords) {
-      const gap = previous ? word.bbox.x0 - previous.bbox.x1 : 0;
-      const threshold = previous ? Math.max(22, (previous.bbox.x1 - previous.bbox.x0) * 0.9) : 0;
-      if (previous && gap > threshold) {
-        row.push(cell.trim());
-        cell = "";
+
+  const rawLines = lines
+    .sort((a, b) => a.y - b.y)
+    .map((line) => {
+      const lineWords = line.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      const segments = [];
+      let current = null;
+
+      for (const word of lineWords) {
+        const gap = current ? word.bbox.x0 - current.x1 : 0;
+        const cellGapThreshold = Math.max(8, medianHeight * 0.62);
+
+        if (!current || gap > cellGapThreshold) {
+          current = {
+            x0: word.bbox.x0,
+            x1: word.bbox.x1,
+            text: word.text
+          };
+          segments.push(current);
+        } else {
+          current.text += " " + word.text;
+          current.x1 = Math.max(current.x1, word.bbox.x1);
+        }
       }
-      cell += (cell ? " " : "") + word.text.trim();
-      previous = word.bbox;
+      return segments;
+    })
+    .filter((segments) => segments.length);
+
+  if (!rawLines.length) return [];
+
+  // Find repeated starts of cells across rows. These are much more reliable
+  // column anchors than splitting every large word gap independently.
+  const anchorTolerance = Math.max(12, medianHeight * 1.15);
+  const anchors = [];
+  rawLines.forEach((segments, lineIndex) => {
+    for (const segment of segments.slice(1)) {
+      let anchor = anchors.find((item) => Math.abs(item.x - segment.x0) <= anchorTolerance);
+      if (!anchor) {
+        anchor = { x: segment.x0, count: 0, lineIds: new Set() };
+        anchors.push(anchor);
+      }
+      if (!anchor.lineIds.has(lineIndex)) {
+        anchor.lineIds.add(lineIndex);
+        anchor.count += 1;
+        anchor.x += (segment.x0 - anchor.x) / anchor.count;
+      }
     }
-    if (cell.trim()) row.push(cell.trim());
-    return row;
-  }).filter((row) => row.length);
+  });
+
+  const minSupport = Math.max(2, Math.ceil(rawLines.length * 0.18));
+  const columns = anchors
+    .filter((anchor) => anchor.count >= minSupport)
+    .sort((a, b) => a.x - b.x)
+    .filter((anchor, index, list) =>
+      index === 0 || anchor.x - list[index - 1].x > anchorTolerance
+    );
+
+  // If the image has no repeated table layout, keep each recognized line
+  // intact instead of creating misleading, inconsistent columns.
+  if (!columns.length) {
+    return rawLines.map((segments) => [segments.map((item) => item.text).join(" ")]);
+  }
+
+  return rawLines.map((segments) => {
+    const cells = Array(columns.length + 1).fill("");
+    segments.forEach((segment, segmentIndex) => {
+      let columnIndex = 0;
+      if (segmentIndex > 0) {
+        let nearestIndex = -1;
+        let nearestDistance = Infinity;
+        columns.forEach((anchor, index) => {
+          const distance = Math.abs(anchor.x - segment.x0);
+          if (distance < nearestDistance) {
+            nearestDistance = distance;
+            nearestIndex = index;
+          }
+        });
+
+        if (nearestIndex >= 0 && nearestDistance <= anchorTolerance * 1.35) {
+          columnIndex = nearestIndex + 1;
+        } else {
+          columnIndex = columns.filter((anchor) => anchor.x < segment.x0).length;
+        }
+      }
+      cells[columnIndex] = cells[columnIndex]
+        ? cells[columnIndex] + " " + segment.text
+        : segment.text;
+    });
+    return cells.map((cell) => cell.trim());
+  }).filter((row) => row.some(Boolean));
 }
 
 function pdfItemsToRows(items) {
@@ -282,7 +406,7 @@ async function processPdfToExcel(file, language, onProgress) {
       const data = await recognize(canvas, language, (progress) => {
         if (progress !== null) onProgress?.(((pageNumber - 1) + progress) / pdf.numPages, "Recognizing scanned page " + pageNumber);
       });
-      rows.push(...groupOcrWords(data.words));
+      rows.push(...groupOcrWords(extractOcrWords(data)));
     }
   }
   onProgress?.(1, "Preparing Excel workbook");
@@ -314,7 +438,7 @@ async function processImageToExcel(file, language, onProgress) {
     if (progress !== null) onProgress?.(progress, "Recognizing text");
     else if (status) onProgress?.(null, status);
   });
-  const rows = groupOcrWords(data.words);
+  const rows = groupOcrWords(extractOcrWords(data));
   if (!rows.length && data.text) {
     return makeWorkbook(data.text.split(/\r?\n/).filter(Boolean).map((line) => [line]), "Image data");
   }
