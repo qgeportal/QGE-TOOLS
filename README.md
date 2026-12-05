@@ -5,7 +5,7 @@ A free, public collection of browser-based file utilities built with React and V
 ## Included tools
 
 - PDF to Excel (extract text-positioned rows; OCR scanned pages)
-- Image to Excel (OCR table-like text into a spreadsheet)
+- Image to Excel (detects visible table grid lines and maps OCR words into their original cells; English is the default for product codes and prices)
 - Image to Text (English and Urdu OCR)
 - PDF to Text (embedded text extraction with OCR fallback)
 - PDF to Image (PNG pages in a ZIP archive)
@@ -34,7 +34,7 @@ npm run preview
 
 The application does not require accounts and does not upload selected documents to a QGE TOOLS server. File conversion and OCR run in the user's browser. The first OCR run downloads the Tesseract worker and the selected language data; those assets are used locally for recognition.
 
-For OCR, QGE TOOLS automatically enlarges smaller images, normalizes contrast, converts to grayscale and applies light sharpening. OCR is not guaranteed: very blurred, handwritten, obstructed or missing characters may remain unreadable and should be checked before relying on the result.
+For OCR, QGE TOOLS automatically enlarges smaller images, normalizes contrast, converts to grayscale and applies light sharpening. For images with visible spreadsheet-style ruling, it detects horizontal and vertical grid lines and assigns recognized words to the corresponding cells. OCR is not guaranteed: very blurred, handwritten, obstructed or missing characters may remain unreadable and should be checked before relying on the result.
 
 The Image Upscaler uses high-quality browser resampling. It enlarges pixel dimensions but is not a generative AI super-resolution model and cannot invent missing detail.
 
