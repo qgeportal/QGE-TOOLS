@@ -141,11 +141,10 @@ function removeTableRules(canvas, grid) {
   const context = canvas.getContext("2d", { willReadFrequently: true });
   context.save();
   context.fillStyle = "#ffffff";
+
   const verticalRadius = Math.max(1, Math.round(canvas.width / 1800));
   const horizontalRadius = Math.max(1, Math.round(canvas.height / 1400));
 
-  // Remove printed table rules before OCR so Tesseract does not mistake
-  // borders for pipes, brackets, or the digit one.
   for (const x of grid.columns) {
     context.fillRect(x - verticalRadius, 0, verticalRadius * 2 + 1, canvas.height);
   }
@@ -153,29 +152,199 @@ function removeTableRules(canvas, grid) {
     context.fillRect(0, y - horizontalRadius, canvas.width, horizontalRadius * 2 + 1);
   }
   context.restore();
+
+  const headerTop = Math.max(0, grid.rows[0] + 3);
+  const headerBottom = Math.max(headerTop + 1, grid.rows[1] - 5);
+  const headerHeight = headerBottom - headerTop;
+  const header = context.getImageData(0, headerTop, canvas.width, headerHeight);
+  const pixels = header.data;
+  let brightness = 0;
+  for (let i = 0; i < pixels.length; i += 4) brightness += pixels[i];
+  brightness /= Math.max(1, pixels.length / 4);
+
+  if (brightness < 155) {
+    for (let i = 0; i < pixels.length; i += 4) {
+      const inverted = 255 - pixels[i];
+      pixels[i] = inverted;
+      pixels[i + 1] = inverted;
+      pixels[i + 2] = inverted;
+    }
+    context.putImageData(header, 0, headerTop);
+  }
+
+  context.save();
+  context.fillStyle = "#ffffff";
+  const iconSize = Math.max(16, Math.round(canvas.width / 150));
+  const iconBottom = grid.rows[1] - 3;
+  for (let index = 1; index < grid.columns.length; index += 1) {
+    const x = grid.columns[index] - iconSize - 3;
+    context.fillRect(x, iconBottom - iconSize, iconSize, iconSize);
+  }
+  context.restore();
+}
+
+function createRegionCanvas(source, left, top, right, bottom, scale = 1, padding = 14) {
+  const cropWidth = Math.max(1, right - left);
+  const cropHeight = Math.max(1, bottom - top);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(cropWidth * scale) + padding * 2;
+  canvas.height = Math.ceil(cropHeight * scale) + padding * 2;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(
+    source,
+    left, top, cropWidth, cropHeight,
+    padding, padding, Math.ceil(cropWidth * scale), Math.ceil(cropHeight * scale)
+  );
+  return { canvas, padding, scale };
+}
+
+async function createOcrWorker(language, onProgress) {
+  const worker = await createWorker(language, OEM.LSTM_ONLY, {
+    logger: (event) => {
+      if (event.status === "recognizing text" && typeof event.progress === "number") {
+        onProgress?.(event.progress);
+      } else if (event.status) {
+        onProgress?.(null, event.status);
+      }
+    }
+  });
+  await worker.setParameters({
+    preserve_interword_spaces: "1",
+    user_defined_dpi: "300"
+  });
+  return worker;
+}
+
+function cellConfidence(words) {
+  const scores = words.map((word) => Number(word.confidence)).filter(Number.isFinite);
+  return scores.length ? scores.reduce((sum, value) => sum + value, 0) / scores.length : 0;
+}
+
+async function extractTableByColumns(source, grid, language, onProgress, mode = "table") {
+  const worker = await createOcrWorker(language, onProgress);
+  const rowCount = grid.rows.length - 1;
+  const columnCount = grid.columns.length - 1;
+  const cells = Array.from({ length: rowCount }, () =>
+    Array.from({ length: columnCount }, () => [])
+  );
+
+  try {
+    for (let column = 0; column < columnCount; column += 1) {
+      const left = grid.columns[column] + 4;
+      const right = grid.columns[column + 1] - 4;
+      const top = grid.rows[0] + 3;
+      const bottom = grid.rows[grid.rows.length - 1] - 3;
+      const region = createRegionCanvas(source, left, top, right, bottom, 1, 16);
+      const result = await worker.recognize(region.canvas, {}, { blocks: true });
+      const words = extractOcrWords(result.data);
+      const yOffset = top - region.padding;
+
+      for (const word of words) {
+        const centerY = (word.bbox.y0 + word.bbox.y1) / 2 + yOffset;
+        const rowIndex = locateInterval(centerY, grid.rows);
+        if (rowIndex >= 0) {
+          cells[rowIndex][column].push({
+            ...word,
+            bbox: {
+              ...word.bbox,
+              y0: word.bbox.y0 + yOffset,
+              y1: word.bbox.y1 + yOffset
+            }
+          });
+        }
+      }
+      onProgress?.((column + 1) / columnCount, "Reading table column " + (column + 1) + " of " + columnCount);
+    }
+
+    const output = cells.map((row) => row.map(wordsToCellText));
+    const retryQueue = [];
+
+    for (let row = 0; row < rowCount; row += 1) {
+      for (let column = 0; column < columnCount; column += 1) {
+        const words = cells[row][column];
+        if (!words.length) continue;
+        const text = output[row][column];
+        const confidence = cellConfidence(words);
+        const looksLikeNoise = /^[\]\[|(){}~'.,:;_]+$/.test(text);
+        if (confidence < 62 || looksLikeNoise || /^0[)\]]$/.test(text)) {
+          retryQueue.push({ row, column, words, confidence, text, looksLikeNoise });
+        }
+      }
+    }
+
+    for (let index = 0; index < retryQueue.length; index += 1) {
+      const item = retryQueue[index];
+      const left = grid.columns[item.column] + 4;
+      const right = grid.columns[item.column + 1] - 4;
+      const top = grid.rows[item.row] + 4;
+      const bottom = grid.rows[item.row + 1] - 4;
+      const region = createRegionCanvas(source, left, top, right, bottom, 2.2, 18);
+      const retried = await worker.recognize(region.canvas, {}, { blocks: true });
+      const retryWords = extractOcrWords(retried.data);
+      const retryText = wordsToCellText(retryWords);
+      const retryConfidence = Number(retried.data.confidence) || cellConfidence(retryWords);
+
+      if (retryText && (retryConfidence > item.confidence || item.looksLikeNoise)) {
+        output[item.row][item.column] = retryText;
+      }
+      onProgress?.(
+        0.72 + ((index + 1) / Math.max(1, retryQueue.length)) * 0.26,
+        "Checking unclear cells " + (index + 1) + " of " + retryQueue.length
+      );
+    }
+
+    if (mode === "all") {
+      const whole = await worker.recognize(source, {}, { blocks: true });
+      const allWords = extractOcrWords(whole.data);
+      const outside = allWords.filter((word) => {
+        const x = (word.bbox.x0 + word.bbox.x1) / 2;
+        const y = (word.bbox.y0 + word.bbox.y1) / 2;
+        return x < grid.columns[0] || x > grid.columns[grid.columns.length - 1] ||
+          y < grid.rows[0] || y > grid.rows[grid.rows.length - 1];
+      });
+      if (outside.length) {
+        const extras = groupOcrWords(outside).map((row) => [row.join(" ")]);
+        return [...extras, ...output.filter((row) => row.some(Boolean))];
+      }
+    }
+
+    return output.filter((row) => row.some(Boolean));
+  } finally {
+    await worker.terminate();
+  }
+}
+
+async function extractImageTable(file, language, onProgress, mode = "table") {
+  const prepared = await prepareOcrImage(file);
+  const grid = detectTableGrid(prepared);
+  if (!grid) {
+    onProgress?.(0.1, "No table borders detected — reading text layout");
+    const data = await recognize(file, language, (progress, message) => {
+      if (progress !== null) onProgress?.(progress, message || "Recognizing text");
+      else if (message) onProgress?.(null, message);
+    });
+    return groupOcrWords(extractOcrWords(data));
+  }
+
+  removeTableRules(prepared, grid);
+  return extractTableByColumns(prepared, grid, language, onProgress, mode);
 }
 
 async function recognize(input, language, onProgress, includePrepared = false) {
   const prepared = await prepareOcrImage(input);
-  const grid = detectedGrid || detectTableGrid(prepared);
+  const grid = detectTableGrid(prepared);
   if (grid) removeTableRules(prepared, grid);
 
-  let worker;
+  const worker = await createOcrWorker(language, onProgress);
   try {
-    worker = await createWorker(language, OEM.LSTM_ONLY, {
-      logger: (event) => {
-        if (event.status === "recognizing text" && typeof event.progress === "number") {
-          onProgress?.(event.progress);
-        } else if (event.status) {
-          onProgress?.(null, event.status);
-        }
-      }
-    });
-    await worker.setParameters({ preserve_interword_spaces: "1", user_defined_dpi: "300" });
     const result = await worker.recognize(prepared, {}, { blocks: true });
     return includePrepared ? { data: result.data, prepared, grid } : result.data;
   } finally {
-    if (worker) await worker.terminate();
+    await worker.terminate();
   }
 }
 
@@ -561,12 +730,15 @@ async function processPdfToExcel(file, language, onProgress) {
     if (pageRows.length) {
       rows.push(...pageRows);
     } else {
-      onProgress?.((pageNumber - 1) / pdf.numPages, "Scanned page found — running OCR");
+      onProgress?.((pageNumber - 1) / pdf.numPages, "Scanned page found — running table OCR");
       const canvas = await renderPdfPage(pdf, pageNumber, 2);
-      const recognized = await recognize(canvas, language, (progress) => {
-        if (progress !== null) onProgress?.(((pageNumber - 1) + progress) / pdf.numPages, "Recognizing scanned page " + pageNumber);
-      }, true);
-      rows.push(...tableRowsFromOcr(recognized.data, recognized.prepared, recognized.grid, "table"));
+      const imageBlob = await saveCanvas(canvas, "image/png");
+      const scannedImage = new File([imageBlob], "scanned-page.png", { type: "image/png" });
+      const scannedRows = await extractImageTable(scannedImage, language, (progress, message) => {
+        if (progress !== null) onProgress?.(((pageNumber - 1) + progress) / pdf.numPages, message);
+        else if (message) onProgress?.(null, message);
+      }, "table");
+      rows.push(...scannedRows);
     }
   }
   onProgress?.(1, "Preparing Excel workbook");
@@ -593,18 +765,8 @@ async function processPdfToText(file, language, onProgress) {
   return new Blob([pages.join("\n\n")], { type: "text/plain;charset=utf-8" });
 }
 
-async function processImageToExcel(file, language, onProgress) {
-  const recognized = await recognize(file, language, (progress, status) => {
-    if (progress !== null) onProgress?.(progress, "Recognizing text and table cells");
-    else if (status) onProgress?.(null, status);
-  }, true);
-  const rows = tableRowsFromOcr(recognized.data, recognized.prepared, recognized.grid, options.mode || "table");
-  if (!rows.length && recognized.data.text) {
-    return makeWorkbook(
-      recognized.data.text.split(/\r?\n/).filter(Boolean).map((line) => [line]),
-      "Image data"
-    );
-  }
+async function processImageToExcel(file, language, onProgress, options = {}) {
+  const rows = await extractImageTable(file, language, onProgress, options.mode || "table");
   return makeWorkbook(rows, "Image data");
 }
 
@@ -690,7 +852,7 @@ export async function processTool(toolId, files, options = {}, onProgress) {
   }
 
   if (toolId === "image-to-excel") {
-    const blob = await processImageToExcel(file, language, onProgress);
+    const blob = await processImageToExcel(file, language, onProgress, options);
     return [makeFileResult(blob, baseName + "-extracted.xlsx", blob.type)];
   }
 
